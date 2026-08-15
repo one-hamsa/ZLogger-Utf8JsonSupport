@@ -11,6 +11,14 @@ namespace ZLogger
     public class AsyncProcessZLogger : ILogger
     {
         public static int globalLogId = -1;
+
+        /// <summary>
+        /// Invoked with each LogId as it is assigned - on the logging caller's thread,
+        /// after level filtering, once per log call (only the incrementing provider
+        /// fires it). il2cpplab tracking builds subscribe to record a call stack per
+        /// log entry (see Il2cppLabCapture).
+        /// </summary>
+        public static Action<int>? onLogIdAssigned;
         readonly Func<string, Exception?, string> ReturnStringStateFormatter = (state, _) => state;
 
         readonly string categoryName;
@@ -28,7 +36,9 @@ namespace ZLogger
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
         {
             var logId = shouldIncrementLogId ? Interlocked.Increment(ref globalLogId) : globalLogId;
-            
+            if (shouldIncrementLogId)
+                onLogIdAssigned?.Invoke(logId);
+
             var factory = CreateLogEntry<TState>.factory;
             if (factory != null)
             {
