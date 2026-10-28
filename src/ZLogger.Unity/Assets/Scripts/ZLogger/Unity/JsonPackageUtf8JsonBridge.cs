@@ -17,6 +17,8 @@ namespace ZLogger.Bridge
     ///     <cref>https://github.com/Cysharp/ZLogger/blob/master/src/ZLogger.Unity/Assets/Scripts/ZLogger/Unity/JsonPackageShims.cs</cref>
     /// </see>
     /// <author>OP</author>
+    /// Values go through Utf8Json's SerializeUnsafe: a segment over its thread-static buffer written
+    /// straight into the stream buffer, so a structured line costs no byte[] per property.
     /// </summary>
     public class Utf8JsonWriter
     {
@@ -70,56 +72,56 @@ namespace ZLogger.Bridge
         public void WriteString(JsonEncodedText text, ReadOnlySpan<byte> span)
         {
             WriteCommaIfNeeded();
-            _writer.Write(Utf8Json.JsonSerializer.Serialize(text.ToString()));
+            _writer.Write(Utf8Json.JsonSerializer.SerializeUnsafe(text.ToString()).AsSpan());
             WriteColon();
-            _writer.Write(Utf8Json.JsonSerializer.Serialize(span.ToArray()));
+            _writer.Write(Utf8Json.JsonSerializer.SerializeUnsafe(span.ToArray()).AsSpan());
         }
 
         public void WriteString(JsonEncodedText text, JsonEncodedText value)
         {
             WriteCommaIfNeeded();
-            _writer.Write(Utf8Json.JsonSerializer.Serialize(text.ToString()));
+            _writer.Write(Utf8Json.JsonSerializer.SerializeUnsafe(text.ToString()).AsSpan());
             WriteColon();
-            _writer.Write(Utf8Json.JsonSerializer.Serialize(value.ToString()));
+            _writer.Write(Utf8Json.JsonSerializer.SerializeUnsafe(value.ToString()).AsSpan());
         }
 
         public void WriteString(JsonEncodedText text, DateTimeOffset timestamp)
         {
             WriteCommaIfNeeded();
-            _writer.Write(Utf8Json.JsonSerializer.Serialize(text.ToString()));
+            _writer.Write(Utf8Json.JsonSerializer.SerializeUnsafe(text.ToString()).AsSpan());
             WriteColon();
-            _writer.Write(Utf8Json.JsonSerializer.Serialize(timestamp.ToString()));
+            _writer.Write(Utf8Json.JsonSerializer.SerializeUnsafe(timestamp.ToString()).AsSpan());
         }
 
         public void WriteString(JsonEncodedText text, string str)
         {
             WriteCommaIfNeeded();
-            _writer.Write(Utf8Json.JsonSerializer.Serialize(text.ToString()));
+            _writer.Write(Utf8Json.JsonSerializer.SerializeUnsafe(text.ToString()).AsSpan());
             WriteColon();
-            _writer.Write(Utf8Json.JsonSerializer.Serialize(str));
+            _writer.Write(Utf8Json.JsonSerializer.SerializeUnsafe(str).AsSpan());
         }
 
         public void WritePropertyName(JsonEncodedText text)
         {
             WriteCommaIfNeeded();
-            _writer.Write(Utf8Json.JsonSerializer.Serialize(text.ToString()));
+            _writer.Write(Utf8Json.JsonSerializer.SerializeUnsafe(text.ToString()).AsSpan());
             WriteColon();
         }
 
         public void WriteNumber(JsonEncodedText text, int x)
         {
             WriteCommaIfNeeded();
-            _writer.Write(Utf8Json.JsonSerializer.Serialize(text.ToString()));
+            _writer.Write(Utf8Json.JsonSerializer.SerializeUnsafe(text.ToString()).AsSpan());
             WriteColon();
-            _writer.Write(Utf8Json.JsonSerializer.Serialize(x));
+            _writer.Write(Utf8Json.JsonSerializer.SerializeUnsafe(x).AsSpan());
         }
 
         public void WriteNumber(JsonEncodedText text, long x)
         {
             WriteCommaIfNeeded();
-            _writer.Write(Utf8Json.JsonSerializer.Serialize(text.ToString()));
+            _writer.Write(Utf8Json.JsonSerializer.SerializeUnsafe(text.ToString()).AsSpan());
             WriteColon();
-            _writer.Write(Utf8Json.JsonSerializer.Serialize(x));
+            _writer.Write(Utf8Json.JsonSerializer.SerializeUnsafe(x).AsSpan());
         }
 
         public void WriteNullValue()
@@ -145,7 +147,7 @@ namespace ZLogger.Bridge
         public void WriteNull(JsonEncodedText text)
         {
             WriteCommaIfNeeded();
-            _writer.Write(Utf8Json.JsonSerializer.Serialize(text.ToString()));
+            _writer.Write(Utf8Json.JsonSerializer.SerializeUnsafe(text.ToString()).AsSpan());
             WriteColon();
             _writer.Write(nullBytes);
         }
@@ -153,9 +155,9 @@ namespace ZLogger.Bridge
         public void WriteDateTimeOffset(JsonEncodedText text, DateTimeOffset timestamp)
         {
             WriteCommaIfNeeded();
-            _writer.Write(Utf8Json.JsonSerializer.Serialize(text.ToString()));
+            _writer.Write(Utf8Json.JsonSerializer.SerializeUnsafe(text.ToString()).AsSpan());
             WriteColon();
-            _writer.Write(Utf8Json.JsonSerializer.Serialize(timestamp));
+            _writer.Write(Utf8Json.JsonSerializer.SerializeUnsafe(timestamp).AsSpan());
         }
     }
 
@@ -166,7 +168,7 @@ namespace ZLogger.Bridge
             if (payload == null)
                 writer.WriteNullValue();
             else
-                writer.GetBufferWriter().Write(Utf8Json.JsonSerializer.Serialize( payload));
+                writer.GetBufferWriter().Write(Utf8Json.JsonSerializer.SerializeUnsafe(payload).AsSpan());
         }
     }
 

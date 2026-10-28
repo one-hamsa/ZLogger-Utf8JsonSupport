@@ -27,7 +27,6 @@ namespace ZLogger
         readonly Stream stream;
         readonly Channel<IZLoggerEntry> channel;
         readonly Task writeLoop;
-        readonly Task                    summaryWriteLoop;
         readonly ZLoggerOptions options;
         readonly CancellationTokenSource cancellationTokenSource;
 
@@ -61,7 +60,10 @@ namespace ZLogger
                 SingleReader = true,
             });
 
-            this.writeLoop = Task.Run(WriteLoop).ContinueWith(t =>
+            // DisposeAsync awaits the loop itself: a faulted-only continuation completes as canceled
+            // when the loop ends normally, and awaiting that throws on every dispose.
+            this.writeLoop = Task.Run(WriteLoop);
+            this.writeLoop.ContinueWith(t =>
             {
                 if (t.IsFaulted && t.Exception != null)
                 {
@@ -69,14 +71,7 @@ namespace ZLogger
                     Debug.LogException(t.Exception);
                 }
             }, TaskContinuationOptions.OnlyOnFaulted);
-            this.summaryWriteLoop = Task.Run(SummaryWriteLoop).ContinueWith(t =>
-            {
-                if (t.IsFaulted && t.Exception != null)
-                {
-                    // Log but don't crash
-                    Debug.LogException(t.Exception);
-                }
-            }, TaskContinuationOptions.OnlyOnFaulted);
+            RegisterForSummaries(this);
         }
 
         private const bool ENABLE_SPAM_DROPPER  = true;
@@ -98,9 +93,12 @@ namespace ZLogger
             new(LogLevel.None, 0),
         });
 
-        private readonly ConcurrentQueue<DateTimeOffset> postTimesQ                  = new();
-        private readonly ConcurrentQueue<DateTimeOffset> postTimesTempQ              = new();
-        private readonly ArrayBufferWriter<byte>         bufferWriterForDebugSpamMsg = new();
+        // Post times inside the spam window, oldest first, as UTC ticks. A ring under lockObject: the
+        // count never passes LIMIT_IN, since a spamming writer adds nothing until the window drains.
+        private readonly long[] postTimes = new long[LIMIT_IN + 1];
+        private          int    postTimesHead;
+        private          int    postTimesCount;
+        private readonly ArrayBufferWriter<byte> bufferWriterForDebugSpamMsg = new();
 
         // Hashes of distinct messages already let through during the current spam episode, so the
         // spam dropper never truncates a unique message — only its repeats are dropped. Guarded by
@@ -161,7 +159,7 @@ namespace ZLogger
                                     dropSummary[LogLevel.Critical],
                                     dropSummary[LogLevel.None],
                                     didDrop,
-                                    postTimesQ.Count,
+                                    postTimesCount,
                                     logStr
                                 ),
                                 logInfo
@@ -190,7 +188,7 @@ namespace ZLogger
                 {
                     if (channel.Writer.TryWrite(log))
                         if (log.LogInfo.LogLevel is not LogLevel.Trace)
-                            postTimesQ.Enqueue(log.LogInfo.Timestamp);
+                            AddPostTime(log.LogInfo.Timestamp);
                 }
             }
         }
@@ -239,8 +237,7 @@ namespace ZLogger
         }
 
         /// <summary>
-        /// Check if the count in the <see cref="postTimesQ"/> are valid and within the time window <see cref="POSTS_SECONDS_WINDOW"/>
-        /// Clears the <see cref="postTimesQ"/> from invalid entries (older than the time window)
+        /// Drops the post times that fell out of the window <see cref="POSTS_SECONDS_WINDOW"/> and judges the rest.
         /// </summary>
         /// <returns>
         /// <ul>
@@ -249,44 +246,32 @@ namespace ZLogger
         /// <li> Null if still in the gray area (not spamming, but not out of spamming mode) </li>
         /// </ul>
         /// </returns>
-        /// <exception cref="Exception">Only when <see cref="DEBUG_SPAM"/> is true</exception>
         private bool? PostsTimesCheck()
         {
-            DateTimeOffset currentDateTime = DateTimeOffset.Now;
-
-#pragma warning disable 162
-            if (DEBUG_SPAM && postTimesTempQ.Count > 0)
-                throw new Exception("postTimesQH.Count > 0");
-#pragma warning restore 162
-
-            postTimesTempQ.Clear(); // technically redundant
-
-            while (postTimesQ.TryDequeue(out var postTime))
+            long cutoff = DateTimeOffset.Now.UtcTicks - TimeSpan.TicksPerSecond * POSTS_SECONDS_WINDOW;
+            while (postTimesCount > 0 && postTimes[postTimesHead] < cutoff)
             {
-                TimeSpan timeDiff = currentDateTime - postTime;
-
-                if (timeDiff <= TimeSpan.FromSeconds(POSTS_SECONDS_WINDOW))
-                {
-                    postTimesTempQ.Enqueue(postTime);
-                }
+                postTimesHead = (postTimesHead + 1) % postTimes.Length;
+                postTimesCount--;
             }
 
-#pragma warning disable 162
-            if (DEBUG_SPAM && postTimesQ.Count > 0)
-                throw new Exception("postTimesQ.Count > 0");
-#pragma warning restore 162
+            if (postTimesCount >= LIMIT_IN) return true;
 
-            postTimesQ.Clear(); // technically redundant
-            while (postTimesTempQ.TryDequeue(out var postTime))
-            {
-                postTimesQ.Enqueue(postTime);
-            }
-
-            if (postTimesQ.Count >= LIMIT_IN) return true;
-
-            if (postTimesQ.Count <= LIMIT_OUT) return false;
+            if (postTimesCount <= LIMIT_OUT) return false;
 
             return null;
+        }
+
+        // Under lockObject. A full ring drops its oldest entry, which the next check would drop anyway.
+        private void AddPostTime(DateTimeOffset postTime)
+        {
+            if (postTimesCount == postTimes.Length)
+            {
+                postTimesHead = (postTimesHead + 1) % postTimes.Length;
+                postTimesCount--;
+            }
+            postTimes[(postTimesHead + postTimesCount) % postTimes.Length] = postTime.UtcTicks;
+            postTimesCount++;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -315,6 +300,9 @@ namespace ZLogger
 
         private static object allThreadsLock = new();
 
+        // Drains every queued entry into the stream buffer, then flushes once - paced to FlushRate,
+        // so a burst costs one flush and one delay instead of one per entry. The entries' own
+        // formatting stays under allThreadsLock.
         async Task WriteLoop()
         {
             var writer = new StreamBufferWriter(stream);
@@ -326,6 +314,7 @@ namespace ZLogger
                 while (await reader.WaitToReadAsync().ConfigureAwait(false))
                 {
                     LogInfo info = default;
+                    int lastLogId = 0;
                     try
                     {
                         while (reader.TryRead(out value))
@@ -367,31 +356,8 @@ namespace ZLogger
                                 AppendLine(writer);
                             }
 
-                            var logId = info.LogId;
+                            lastLogId = Math.Max(info.LogId, lastLogId);
                             info = default;
-
-                            if (options.FlushRate != null && !cancellationTokenSource.IsCancellationRequested)
-                            {
-                                sw.Stop();
-                                var sleepTime = options.FlushRate.Value - sw.Elapsed;
-                                if (sleepTime > TimeSpan.Zero && !ignoreDelay)
-                                {
-                                    try
-                                    {
-                                        await Task.Delay(sleepTime, cancellationTokenSource.Token)
-                                            .ConfigureAwait(false);
-                                    }
-                                    catch (OperationCanceledException)
-                                    {
-                                    }
-                                }
-                            }
-
-                            writer.Flush(); // flush before wait.
-                            lastLogIdWritten = Math.Max(logId, lastLogIdWritten);
-
-                            sw.Reset();
-                            sw.Start();
                         }
                     }
                     catch (Exception ex)
@@ -409,6 +375,29 @@ namespace ZLogger
                         }
                         catch { }
                     }
+
+                    if (options.FlushRate != null && !ignoreDelay && !cancellationTokenSource.IsCancellationRequested)
+                    {
+                        sw.Stop();
+                        var sleepTime = options.FlushRate.Value - sw.Elapsed;
+                        if (sleepTime > TimeSpan.Zero)
+                        {
+                            try
+                            {
+                                await Task.Delay(sleepTime, cancellationTokenSource.Token)
+                                    .ConfigureAwait(false);
+                            }
+                            catch (OperationCanceledException)
+                            {
+                            }
+                        }
+                    }
+
+                    writer.Flush();
+                    lastLogIdWritten = Math.Max(lastLogId, lastLogIdWritten);
+
+                    sw.Reset();
+                    sw.Start();
                 }
             }
             catch (OperationCanceledException)
@@ -427,93 +416,134 @@ namespace ZLogger
             }
         }
 
-        private async Task SummaryWriteLoop()
+        // One timer for every live writer: each instance used to run its own 100 ms delay loop, and a
+        // session has over a dozen writers, so the timers alone were a steady allocation stream.
+        private static readonly List<AsyncStreamLineMessageWriter> liveWriters = new();
+        private static Task? sharedSummaryLoop;
+        private static CancellationTokenSource? sharedSummaryCancellation;
+
+        private static void RegisterForSummaries(AsyncStreamLineMessageWriter writer)
+        {
+            lock (lockObject)
+            {
+                liveWriters.Add(writer);
+                if (sharedSummaryLoop != null)
+                    return;
+
+                var cancellation = new CancellationTokenSource();
+                sharedSummaryCancellation = cancellation;
+                sharedSummaryLoop = Task.Run(() => SharedSummaryLoop(cancellation.Token));
+            }
+        }
+
+        private static void UnregisterForSummaries(AsyncStreamLineMessageWriter writer)
+        {
+            lock (lockObject)
+            {
+                liveWriters.Remove(writer);
+                if (liveWriters.Count > 0)
+                    return;
+
+                sharedSummaryCancellation?.Cancel();
+                sharedSummaryCancellation = null;
+                sharedSummaryLoop = null;
+            }
+        }
+
+        private static async Task SharedSummaryLoop(CancellationToken cancellationToken)
         {
             try
             {
                 while (true)
                 {
-                    await Task.Delay(TimeSpan.FromMilliseconds(100), cancellationTokenSource.Token)
+                    await Task.Delay(TimeSpan.FromMilliseconds(100), cancellationToken)
                         .ConfigureAwait(false);
 
                     lock (lockObject)
                     {
-                        if (!didDrop) continue;
-
-                        try
-                        {
-                            CheckPostsTimesAndSetIsSpamming();
-                        }
-                        catch
-                        {
-                            // ignored
-                        }
-
-                        if (isSpamming) continue;
-
-                        // create summary log entry
-                        try
-                        {
-                            int logId = Interlocked.Increment(ref AsyncProcessZLogger.globalLogId);
-
-                            Exception? exception = null; // can add an exception new Exception("Log spamming detected")
-                            var logInfo = new LogInfo(
-                                logId,
-                                "ZLogger",
-                                DateTimeOffset.Now,
-                                LogLevel.Critical,
-                                new EventId(0),
-                                exception
-                            );
-
-                            int droppedCount = dropSummary[LogLevel.Critical]
-                                               + dropSummary[LogLevel.Error]
-                                               + dropSummary[LogLevel.Warning]
-                                               + dropSummary[LogLevel.Information]
-                                               + dropSummary[LogLevel.Debug]
-                                               + dropSummary[LogLevel.Trace];
-
-                            IZLoggerEntry? entry =
-                                FormatLogState<object, int, int, int, int, int, int, int, uint, uint>.Factory(
-                                    new
-                                    (
-                                        null,
-                                        "Truncated {0} log messages (Critical: {1}, Error: {2}, Warning: {3}, Information: {4}, Debug: {5}, Trace: {6}) because had more than {7} logs in {8} seconds",
-                                        droppedCount,
-                                        dropSummary[LogLevel.Critical],
-                                        dropSummary[LogLevel.Error],
-                                        dropSummary[LogLevel.Warning],
-                                        dropSummary[LogLevel.Information],
-                                        dropSummary[LogLevel.Debug],
-                                        dropSummary[LogLevel.Trace],
-                                        LIMIT_IN,
-                                        POSTS_SECONDS_WINDOW
-                                    ),
-                                    logInfo
-                                );
-
-                            channel.Writer.TryWrite(entry);
-
-                            // reset drop summary
-                            foreach (var key in dropSummary.Keys)
-                            {
-                                dropSummary[key] = 0;
-                            }
-                        }
-                        catch
-                        {
-                            // ignored
-                        }
-                        finally
-                        {
-                            didDrop = false;
-                        }
+                        for (int i = 0; i < liveWriters.Count; i++)
+                            liveWriters[i].WriteDropSummaryIfNeeded();
                     }
                 }
             }
             catch (OperationCanceledException)
             {
-                // expected when disposing
+                // expected when the last writer is disposed
+            }
+            catch (Exception ex)
+            {
+                try
+                {
+                    Console.WriteLine(ex);
+                }
+                catch { }
+            }
+        }
+
+        // Once a spam episode is over, reports what it dropped as one Critical entry. Under lockObject.
+        private void WriteDropSummaryIfNeeded()
+        {
+            if (!didDrop) return;
+
+            try
+            {
+                CheckPostsTimesAndSetIsSpamming();
+            }
+            catch
+            {
+                // ignored
+            }
+
+            if (isSpamming) return;
+
+            // create summary log entry
+            try
+            {
+                int logId = Interlocked.Increment(ref AsyncProcessZLogger.globalLogId);
+
+                Exception? exception = null; // can add an exception new Exception("Log spamming detected")
+                var logInfo = new LogInfo(
+                    logId,
+                    "ZLogger",
+                    DateTimeOffset.Now,
+                    LogLevel.Critical,
+                    new EventId(0),
+                    exception
+                );
+
+                int droppedCount = dropSummary[LogLevel.Critical]
+                                   + dropSummary[LogLevel.Error]
+                                   + dropSummary[LogLevel.Warning]
+                                   + dropSummary[LogLevel.Information]
+                                   + dropSummary[LogLevel.Debug]
+                                   + dropSummary[LogLevel.Trace];
+
+                IZLoggerEntry? entry =
+                    FormatLogState<object, int, int, int, int, int, int, int, uint, uint>.Factory(
+                        new
+                        (
+                            null,
+                            "Truncated {0} log messages (Critical: {1}, Error: {2}, Warning: {3}, Information: {4}, Debug: {5}, Trace: {6}) because had more than {7} logs in {8} seconds",
+                            droppedCount,
+                            dropSummary[LogLevel.Critical],
+                            dropSummary[LogLevel.Error],
+                            dropSummary[LogLevel.Warning],
+                            dropSummary[LogLevel.Information],
+                            dropSummary[LogLevel.Debug],
+                            dropSummary[LogLevel.Trace],
+                            LIMIT_IN,
+                            POSTS_SECONDS_WINDOW
+                        ),
+                        logInfo
+                    );
+
+                channel.Writer.TryWrite(entry);
+
+                // reset drop summary
+                foreach (var key in dropSummary.Keys)
+                {
+                    dropSummary[key] = 0;
+                }
             }
             catch (Exception ex)
             {
@@ -530,6 +560,10 @@ namespace ZLogger
                 }
                 catch { }
             }
+            finally
+            {
+                didDrop = false;
+            }
         }
 
         public async ValueTask DisposeAsync()
@@ -538,8 +572,8 @@ namespace ZLogger
             {
                 channel.Writer.Complete();
                 cancellationTokenSource.Cancel();
+                UnregisterForSummaries(this);
                 await writeLoop.ConfigureAwait(false);
-                await summaryWriteLoop.ConfigureAwait(false);
             }
             finally
             {
