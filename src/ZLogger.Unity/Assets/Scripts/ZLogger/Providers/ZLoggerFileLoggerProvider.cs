@@ -16,8 +16,8 @@ namespace ZLogger.Providers
         AsyncStreamLineMessageWriter streamWriter;
         private readonly bool isStructured;
 
-        public int lastLogIdWritten => streamWriter.lastLogIdWritten;
-        public int lastLogIdQueued => streamWriter.lastLogIdQueued;
+        public long queuedEntryCount => streamWriter.queuedEntryCount;
+        public long flushedEntryCount => streamWriter.flushedEntryCount;
 
         public ZLoggerFileLoggerProvider(string filePath, IOptionsMonitor<ZLoggerOptions> options)
             : this(filePath, DefaultOptionName, options)

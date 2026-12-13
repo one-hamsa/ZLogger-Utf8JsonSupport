@@ -104,20 +104,20 @@ namespace ZLogger
         // spam dropper never truncates a unique message — only its repeats are dropped. Guarded by
         // lockObject (touched from Post and from the spam-exit transition), cleared when spam ends.
         private readonly HashSet<long> seenDuringSpam = new();
-        public int lastLogIdWritten { get; private set; }
-        public int lastLogIdQueued { get; private set; }
+        private long queuedEntries;
+        private long flushedEntries;
+        public long queuedEntryCount => Interlocked.Read(ref queuedEntries);
+        public long flushedEntryCount => Interlocked.Read(ref flushedEntries);
 
         private static readonly object lockObject = new();
 
         [MethodImpl(MethodImplOptions.AggressiveInlining), HideInCallstack]
         public void Post(IZLoggerEntry log)
         {
-            lastLogIdQueued = Math.Max(log.LogInfo.LogId, lastLogIdQueued);
-            
 #pragma warning disable 162
             if (!ENABLE_SPAM_DROPPER)
             {
-                channel.Writer.TryWrite(log);
+                TryEnqueue(log);
                 return;
             }
 #pragma warning restore 162
@@ -165,7 +165,7 @@ namespace ZLogger
                                 logInfo
                             );
 
-                        channel.Writer.TryWrite(entry);
+                        TryEnqueue(entry);
 #pragma warning restore 162
                     }
 
@@ -175,7 +175,7 @@ namespace ZLogger
                         // unique error buried in a spam burst therefore still reaches the log.
                         if (seenDuringSpam.Add(ComputeMessageHash(log)))
                         {
-                            channel.Writer.TryWrite(log);
+                            TryEnqueue(log);
                         }
                         else
                         {
@@ -186,11 +186,20 @@ namespace ZLogger
                 }
                 else
                 {
-                    if (channel.Writer.TryWrite(log))
-                        if (log.LogInfo.LogLevel is not LogLevel.Trace)
-                            AddPostTime(log.LogInfo.Timestamp);
+                    var info = log.LogInfo;
+                    if (TryEnqueue(log) && info.LogLevel is not LogLevel.Trace)
+                        AddPostTime(info.Timestamp);
                 }
             }
+        }
+
+        private bool TryEnqueue(IZLoggerEntry entry)
+        {
+            if (!channel.Writer.TryWrite(entry))
+                return false;
+
+            Interlocked.Increment(ref queuedEntries);
+            return true;
         }
 
         // Stable identity for a log entry, used to dedup repeats during spam mode. Formats the
@@ -314,11 +323,12 @@ namespace ZLogger
                 while (await reader.WaitToReadAsync().ConfigureAwait(false))
                 {
                     LogInfo info = default;
-                    int lastLogId = 0;
+                    int drainedEntries = 0;
                     try
                     {
                         while (reader.TryRead(out value))
                         {
+                            drainedEntries++;
                             // XXX this solves the problem of corruption when alternating threads but I'm not sure why (OP)
                             lock (allThreadsLock)
                             {
@@ -356,7 +366,6 @@ namespace ZLogger
                                 AppendLine(writer);
                             }
 
-                            lastLogId = Math.Max(info.LogId, lastLogId);
                             info = default;
                         }
                     }
@@ -394,7 +403,7 @@ namespace ZLogger
                     }
 
                     writer.Flush();
-                    lastLogIdWritten = Math.Max(lastLogId, lastLogIdWritten);
+                    Interlocked.Add(ref flushedEntries, drainedEntries);
 
                     sw.Reset();
                     sw.Start();
@@ -537,7 +546,7 @@ namespace ZLogger
                         logInfo
                     );
 
-                channel.Writer.TryWrite(entry);
+                TryEnqueue(entry);
 
                 // reset drop summary
                 foreach (var key in dropSummary.Keys)
